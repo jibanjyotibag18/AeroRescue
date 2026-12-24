@@ -1,0 +1,137 @@
+// VEHICLE UNIT: ESP32 + MPU6050 + NEO-6M GPS + buzzer + cancel button
+// Library needed: TinyGPSPlus
+//
+// MPU6050: SDA->21, SCL->22, VCC->3V3, GND->GND
+// GPS:     TX->16,  RX->17
+// Buzzer:  25 -> buzzer (+)
+// Button:  33 -> button -> GND
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <TinyGPSPlus.h>
+
+const char* SSID = "RescueDrone";      // same as drone unit
+const char* PASS = "change-me-123";    // same as drone unit
+const char* URL  = "http://192.168.4.1/alert";
+
+const int BUZZER = 25, BUTTON = 33;
+const float IMPACT_G = 4.0;            // crash shock threshold
+const float TILT_DEG = 60.0;           // rollover angle
+const unsigned long TILT_MS = 3000;    // tilt must last this long
+const unsigned long CANCEL_MS = 10000; // time to cancel a false alarm
+
+TinyGPSPlus gps;
+enum State { MONITOR, COUNTDOWN, SENDING, SENT };
+State state = MONITOR;
+String crashType;
+unsigned long stateStart = 0, tiltStart = 0, lastTry = 0, lastImu = 0;
+
+void writeReg(byte reg, byte val) {
+  Wire.beginTransmission(0x68);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool readAccel(float &x, float &y, float &z) {
+  Wire.beginTransmission(0x68);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(0x68, 6) != 6) return false;
+  int16_t v[3];
+  for (int i = 0; i < 3; i++) {
+    int hi = Wire.read();
+    int lo = Wire.read();
+    v[i] = (int16_t)((hi << 8) | lo);
+  }
+  x = v[0] / 4096.0; y = v[1] / 4096.0; z = v[2] / 4096.0; // +-8g range
+  return true;
+}
+
+void checkCrash() {
+  float x, y, z;
+  if (!readAccel(x, y, z)) return;
+  float g = sqrt(x * x + y * y + z * z);
+  float tilt = g > 0.1 ? acos(constrain(z / g, -1.0f, 1.0f)) * 180.0 / PI : 0;
+
+  bool crash = false;
+  if (g > IMPACT_G) { crash = true; crashType = "IMPACT"; }
+
+  if (tilt > TILT_DEG) {
+    if (tiltStart == 0) tiltStart = millis();
+    if (millis() - tiltStart > TILT_MS) { crash = true; crashType = "ROLLOVER"; }
+  } else {
+    tiltStart = 0;
+  }
+
+  if (crash) {
+    Serial.println("Crash detected: " + crashType);
+    state = COUNTDOWN;
+    stateStart = millis();
+  }
+}
+
+bool sendAlert() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.setTimeout(3000);
+  http.begin(URL);
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  String body = "lat=" + String(gps.location.lat(), 6) +
+                "&lng=" + String(gps.location.lng(), 6) +
+                "&type=" + crashType;
+  int code = http.POST(body);
+  http.end();
+  return code == 200;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, 16, 17);
+  pinMode(BUZZER, OUTPUT);
+  pinMode(BUTTON, INPUT_PULLUP);
+  Wire.begin(21, 22);
+  writeReg(0x6B, 0x00); // wake MPU6050
+  writeReg(0x1C, 0x10); // accelerometer +-8g
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(SSID, PASS);
+  WiFi.setAutoReconnect(true);
+}
+
+void loop() {
+  while (Serial2.available()) gps.encode(Serial2.read());
+
+  switch (state) {
+    case MONITOR:
+      if (millis() - lastImu >= 10) { lastImu = millis(); checkCrash(); }
+      break;
+
+    case COUNTDOWN:
+      digitalWrite(BUZZER, (millis() / 250) % 2);
+      if (digitalRead(BUTTON) == LOW) {
+        Serial.println("Cancelled by user");
+        digitalWrite(BUZZER, LOW);
+        tiltStart = 0;
+        state = MONITOR;
+        delay(1000);
+      } else if (millis() - stateStart > CANCEL_MS) {
+        digitalWrite(BUZZER, LOW);
+        state = SENDING;
+      }
+      break;
+
+    case SENDING:
+      if (millis() - lastTry > 2000) {
+        lastTry = millis();
+        if (!gps.location.isValid()) Serial.println("Waiting for GPS fix...");
+        else if (sendAlert()) { Serial.println("Alert delivered"); state = SENT; }
+        else Serial.println("Send failed, retrying");
+      }
+      break;
+
+    case SENT: // press button to re-arm the detector
+      if (digitalRead(BUTTON) == LOW) { tiltStart = 0; state = MONITOR; delay(1000); }
+      break;
+  }
+}
